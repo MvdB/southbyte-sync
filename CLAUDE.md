@@ -13,6 +13,7 @@ directories, plus `pruefsummen.py`, which checks and copies those directories by
 ```bash
 # Run the sync (reads .env from the repo root)
 python hf_sync.py
+python hf_sync.py --platz   # only report what is outstanding and whether it fits
 
 # Windows entrypoint — note: hardcoded to A:\.venv\Scripts\python.exe in hf_sync.bat
 hf_sync.bat
@@ -26,7 +27,7 @@ python pruefsummen.py reparieren /mnt/store
 ruff check .
 ruff format --check .
 mypy hf_sync.py pruefsummen.py
-python -m unittest test_pruefsummen   # name the module: discovery walks into model directories
+python -m unittest test_pruefsummen test_hf_sync   # name the module: discovery walks into model directories
 ```
 
 ## Architecture
@@ -39,9 +40,13 @@ Everything lives in `hf_sync.py`. The control flow in `main()`:
    `LocalCache`) against the user's collections. Falls back from exact-match to
    case-insensitive substring match. `api.get_collection(slug)` is required because
    `list_collections` returns truncated item lists.
-3. For each `item_type == "model"` in the collection:
-   - `get_remote_info()` → current commit SHA **and** the repo's file list (both come
-     from the same `model_info` call)
+3. `get_remote_info()` for every model first → current commit SHA **and** the file list with
+   sizes and checksums. `ausstehend()` turns that into bytes per model, `platz_melden()` logs the
+   total before the first download starts.
+4. For each model:
+   - `passt()` measures the disk again and holds a model back if less than `HF_MIN_FREE_GB`
+     (default 200) would remain. The disk is usually shared, so the overview alone is not enough.
+     A model of unknown size is not started either.
    - `sync_model()` decides skip / download / update based on `(local dir exists)`,
      `state[model_id].sha`, and `remote_sha`. State is written after every successful
      model so the run is resumable.
@@ -62,7 +67,7 @@ repos too. That file is the reference for `pruefen` and `kopieren`, so neither n
   holes, and an upstream update can have the same size as its predecessor. Both happened, and the
   first one cost archived models their only good copy.
 - `kopieren` writes to `<name>.unvollstaendig` past the page cache, reads it back, and renames only
-  a correct copy. Exit 0 means every file at the target is right — anything that deletes the source
+  a correct copy. It refuses to leave less than 50 GB free at the target. Exit 0 means every file at the target is right — anything that deletes the source
   afterwards must depend on that exit code.
 - Computed checksums are kept in `.pruefsummen.sqlite`, valid while size and mtime are unchanged.
 - `pruefen` reports small files that differ as `geaendert`: people edit configs by hand.
@@ -79,8 +84,8 @@ Layout convention: `owner/repo` on HF becomes the directory `owner--repo/` local
 Persistent files at repo root, all gitignored:
 - `.sync_state.json` — `{model_id: {sha, local_dir}}`, the source of truth for "is this up to date"
 - `hf_sync.log` — full run log (appended each run)
-- `.env` — `HF_TOKEN` (required), `HF_COLLECTION` (optional, default `LocalCache`) and
-  `HF_PRUNE_MODE` (optional, default `move`). It is loaded
+- `.env` — `HF_TOKEN` (required), `HF_COLLECTION` (optional, default `LocalCache`),
+  `HF_MIN_FREE_GB` (optional, default 200) and `HF_PRUNE_MODE` (optional, default `move`). It is loaded
   *before* the config constants are evaluated — they are module-level, so a later load
   would be silently ignored. Loaded without `override`, so a one-off
   `HF_PRUNE_MODE=report ./hf_sync.sh` beats the `.env` value.

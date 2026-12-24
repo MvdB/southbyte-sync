@@ -15,8 +15,14 @@ Konfiguration:
     .env Datei im selben Verzeichnis mit HF_TOKEN=hf_...
     HF_PRUNE_MODE=move|delete|report steuert, was mit Dateien passiert,
     die es stromaufwärts nicht mehr gibt (Vorgabe: move).
+    HF_MIN_FREE_GB so viel Platz bleibt auf der Platte immer frei (Vorgabe: 200).
+
+Aufruf:
+    hf_sync.py           synchronisieren
+    hf_sync.py --platz   nur zeigen, was aussteht und ob es auf die Platte passt
 """
 
+import argparse
 import json
 import logging
 import os
@@ -24,14 +30,19 @@ import shutil
 import sys
 from collections.abc import Iterator
 from contextlib import contextmanager
+from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
 from huggingface_hub import HfApi, constants, hf_hub_download, snapshot_download
-from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
+from huggingface_hub.utils import (
+    GatedRepoError,
+    RepositoryNotFoundError,
+    filter_repo_objects,
+)
 
-from pruefsummen import DB, Gemerkt, pruefen, soll_lesen
+from pruefsummen import DB, VERMERKE, Gemerkt, pruefen, soll_lesen
 
 # ---------------------------------------------------------------------------
 # Pfade und .env
@@ -79,6 +90,21 @@ ALLOW_PATTERNS: dict[str, list[str]] = {
 #   report  – nur melden, nichts anfassen (auch der Rückfall bei Tippfehlern)
 PRUNE_MODE = os.environ.get("HF_PRUNE_MODE", "move").strip().lower()
 
+
+def reserve_lesen(wert: str) -> int:
+    """GB aus der Umgebung in Bytes; bei Unsinn gilt die Vorgabe, nie "keine Reserve"."""
+    try:
+        gb = float(wert)
+    except ValueError:
+        gb = -1.0
+    return int((gb if 0 <= gb < float("inf") else 200.0) * (1 << 30))
+
+
+# So viel bleibt auf der Platte immer frei. Ein Modell, das darunter führen würde,
+# wird nicht angefangen; der nächste Lauf versucht es wieder. Großzügig, weil auf
+# derselben Platte meist noch anderes wächst (Container-Images, Messläufe).
+RESERVE = reserve_lesen(os.environ.get("HF_MIN_FREE_GB", "200"))
+
 # ---------------------------------------------------------------------------
 # Setup
 # ---------------------------------------------------------------------------
@@ -100,6 +126,14 @@ log = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # Hilfsfunktionen
 # ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Fern:
+    """Eine Datei, wie HuggingFace sie gerade ausliefert."""
+
+    groesse: int
+    summe: str | None
 
 
 def load_token() -> str:
@@ -313,8 +347,8 @@ def pruefen_und_nachladen(model_id: str, token: str, gemerkt: Gemerkt) -> bool:
     return True
 
 
-def get_remote_info(api: HfApi, model_id: str, token: str) -> tuple[str | None, dict[str, int]]:
-    """Commit-SHA und Dateiliste (Pfad → Größe) des Modells auf HuggingFace.
+def get_remote_info(api: HfApi, model_id: str, token: str) -> tuple[str | None, dict[str, Fern]]:
+    """Commit-SHA und Dateiliste (Pfad → Größe und Prüfsumme) des Modells auf HuggingFace.
 
     Beides kommt aus demselben model_info-Aufruf; die Dateiliste ist die
     Grundlage fürs Aufräumen und bleibt bei jedem Fehler leer, damit ein
@@ -323,7 +357,10 @@ def get_remote_info(api: HfApi, model_id: str, token: str) -> tuple[str | None, 
     try:
         info = api.model_info(model_id, token=token, files_metadata=True)
         sha: str | None = info.sha
-        return sha, {s.rfilename: s.size or 0 for s in (info.siblings or [])}
+        return sha, {
+            s.rfilename: Fern(s.size or 0, s.lfs.sha256 if s.lfs else s.blob_id)
+            for s in (info.siblings or [])
+        }
     except RepositoryNotFoundError:
         log.error(f"[{model_id}] Repository nicht gefunden (privat oder gelöscht?).")
         return None, {}
@@ -333,6 +370,81 @@ def get_remote_info(api: HfApi, model_id: str, token: str) -> tuple[str | None, 
     except Exception as exc:
         log.warning(f"[{model_id}] SHA konnte nicht abgerufen werden: {exc}")
         return None, {}
+
+
+def ist_aktuell(model_id: str, remote_sha: str | None, state: dict) -> bool:
+    """Liegt das Modell lokal in genau der Fassung, die HuggingFace gerade ausliefert?"""
+    local_dir = local_dir_for(model_id)
+    stored = state.get(model_id, {})
+    return bool(
+        remote_sha
+        and stored.get("sha") == remote_sha
+        # Muster gehören zum Zustand: ändert man sie, passt der SHA weiterhin,
+        # das lokale Dateiset aber nicht mehr. Ohne diesen Vergleich bliebe die
+        # Änderung bis zum nächsten Remote-Commit wirkungslos.
+        and stored.get("allow") == allow_patterns_for(model_id)
+        and local_dir.exists()
+        and any(local_dir.iterdir())
+    )
+
+
+def ausstehend(
+    model_id: str, remote_sha: str | None, remote_files: dict[str, Fern], state: dict
+) -> int:
+    """Bytes, die der nächste Download dieses Modells höchstens zusätzlich belegt.
+
+    Eine ersetzte Datei zählt voll, weil die alte erst weicht, wenn die neue
+    fertig ist. Was ein abgebrochener Lauf schon geladen hat, belegt den Platz
+    bereits und wird fortgesetzt.
+    """
+    if ist_aktuell(model_id, remote_sha, state):
+        return 0
+    local_dir = local_dir_for(model_id)
+    summe = 0
+    for rel in filter_repo_objects(
+        remote_files,
+        allow_patterns=allow_patterns_for(model_id),
+        ignore_patterns=IGNORE_PATTERNS,
+    ):
+        fern, datei, soll = remote_files[rel], local_dir / rel, soll_lesen(local_dir, rel)
+        vorhanden = (
+            soll is not None
+            and soll.summe == fern.summe
+            and datei.is_file()
+            and datei.stat().st_size == fern.groesse
+        )
+        summe += 0 if vorhanden else fern.groesse
+    halbe = sum(
+        f.stat().st_blocks * 512
+        for f in (local_dir / VERMERKE).rglob("*.incomplete")
+        if f.is_file()
+    )
+    return max(0, summe - halbe)
+
+
+def passt(bedarf: int) -> bool:
+    """Bleibt nach dem Download noch die Reserve frei? Ohne Bedarf immer ja."""
+    return bedarf == 0 or shutil.disk_usage(SCRIPT_DIR).free - bedarf >= RESERVE
+
+
+def platz_melden(bedarf: dict[str, int]) -> None:
+    """Sagt vor dem ersten Download, was dazukommt und was danach übrig bleibt."""
+    platte = shutil.disk_usage(SCRIPT_DIR)
+    offen = {m: b for m, b in bedarf.items() if b}
+    for model_id, b in offen.items():
+        log.info(f"[AUSSTEHEND] {model_id}  ({human(b)})")
+    gesamt = sum(offen.values())
+    log.info(
+        f"[PLATZ]    frei {human(platte.free)} von {human(platte.total)}"
+        f" · ausstehend {human(gesamt)} in {len(offen)} Modell(en)"
+        f" · Reserve {human(RESERVE)}"
+    )
+    if gesamt and platte.free - gesamt < RESERVE:
+        fehlt = RESERVE - (platte.free - gesamt)
+        log.warning(
+            f"[PLATZ]    Nicht alles passt, es fehlen {human(fehlt)}."
+            " Geladen wird nur, was die Reserve nicht angreift."
+        )
 
 
 def sync_model(
@@ -350,20 +462,11 @@ def sync_model(
     stored = state.get(model_id, {})
     stored_sha = stored.get("sha")
     allow = allow_patterns_for(model_id)
-    # Muster gehören zum Zustand: ändert man sie, passt der SHA weiterhin,
-    # das lokale Dateiset aber nicht mehr. Ohne diesen Vergleich bliebe die
-    # Änderung bis zum nächsten Remote-Commit wirkungslos.
     patterns_changed = stored.get("allow") != allow
     is_present = local_dir.exists() and any(local_dir.iterdir())
 
     # Aktuell prüfen
-    if (
-        is_present
-        and stored_sha
-        and remote_sha
-        and stored_sha == remote_sha
-        and not patterns_changed
-    ):
+    if remote_sha and ist_aktuell(model_id, remote_sha, state):
         log.info(f"[OK]       {model_id}  (sha {remote_sha[:8]}…)")
         return "skipped"
 
@@ -423,6 +526,14 @@ def sync_model(
 
 
 def main() -> None:
+    p = argparse.ArgumentParser(description="Spiegelt eine HuggingFace-Collection.")
+    p.add_argument(
+        "--platz",
+        action="store_true",
+        help="nur zeigen, was aussteht und ob es auf die Platte passt",
+    )
+    nur_platz = p.parse_args().platz
+
     log.info("=" * 60)
     log.info(f"HF LocalCache Sync  —  Collection: '{COLLECTION_NAME}'")
     log.info("=" * 60)
@@ -457,14 +568,31 @@ def main() -> None:
         )
 
     # Modelle synchronisieren
-    counts = {"skipped": 0, "downloaded": 0, "updated": 0, "failed": 0}
+    # Erst alle Größen holen, dann laden: Nur so steht vorher fest, ob es reicht.
+    fern = {item.item_id: get_remote_info(api, item.item_id, token) for item in model_items}
+    bedarf = {m: ausstehend(m, sha, files, state) for m, (sha, files) in fern.items()}
+    platz_melden(bedarf)
+    if nur_platz:
+        return
+
+    counts = {"skipped": 0, "downloaded": 0, "updated": 0, "held": 0, "failed": 0}
     pruned_files = 0
     pruned_bytes = 0
 
-    for item in model_items:
-        model_id = item.item_id
-        remote_sha, remote_files = get_remote_info(api, model_id, token)
-        groesste = max(remote_files.values(), default=0)
+    for model_id, (remote_sha, remote_files) in fern.items():
+        if not remote_files:  # Größe unbekannt, Grund steht schon im Protokoll
+            counts["failed"] += 1
+            continue
+        # Erneut messen: Seit der Übersicht kann die Platte voller geworden sein.
+        if not passt(bedarf[model_id]):
+            log.error(
+                f"[PLATZ]    {model_id}  → braucht {human(bedarf[model_id])},"
+                f" frei sind {human(shutil.disk_usage(SCRIPT_DIR).free)}. Nicht geladen,"
+                f" sonst blieben weniger als {human(RESERVE)} frei."
+            )
+            counts["held"] += 1
+            continue
+        groesste = max(f.groesse for f in remote_files.values())
         result = sync_model(model_id, token, remote_sha, state, groesste)
         if result != "failed" and not pruefen_und_nachladen(model_id, token, gemerkt):
             result = "failed"
@@ -484,6 +612,7 @@ def main() -> None:
     log.info(f"  Aktuell (übersprungen): {counts['skipped']}")
     log.info(f"  Neu heruntergeladen:    {counts['downloaded']}")
     log.info(f"  Aktualisiert:           {counts['updated']}")
+    log.info(f"  Zu wenig Platz:         {counts['held']}")
     log.info(f"  Fehlgeschlagen:         {counts['failed']}")
     if PRUNE_MODE == "move":
         aufraeumen = f"verschoben nach {RETIRE_DIR}"
@@ -496,7 +625,7 @@ def main() -> None:
     )
     log.info("=" * 60)
 
-    if counts["failed"] > 0:
+    if counts["failed"] or counts["held"]:
         sys.exit(1)
 
 

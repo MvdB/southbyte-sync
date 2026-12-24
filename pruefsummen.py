@@ -44,7 +44,7 @@ HALB = ".unvollstaendig"  # Endung, solange eine Kopie nicht geprüft ist
 BLOCK = 8 << 20
 SYNC_STAND = SCRIPT_DIR / ".sync_state.json"  # je Modell der Commit, den hf_sync.py zuletzt holte
 TAG = 86400
-RESERVE = 50 << 30  # so viel Platz bleibt beim Nachladen auf der lokalen Platte frei
+RESERVE = 50 << 30  # so viel Platz bleibt beim Kopieren und Nachladen auf jeder Platte frei
 
 log = logging.getLogger(__name__)
 
@@ -211,6 +211,9 @@ def datei_kopieren(quelle: Path, ziel: Path, summe: str, gemerkt: Gemerkt) -> st
     """Kopiert, liest zurück, benennt erst dann um. Gibt im Fehlerfall den Grund zurück."""
     art, halb = art_von(summe), ziel.with_name(ziel.name + HALB)
     try:
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        if shutil.disk_usage(ziel.parent).free < quelle.stat().st_size + RESERVE:
+            return f"zu wenig Platz in {ziel.parent}"
         if uebertragen(quelle, halb, art) != summe:
             grund: str | None = "Quelle passt nicht zur Prüfsumme"
         elif rechnen(halb, art) != summe:
