@@ -77,39 +77,73 @@ class Spiegel(unittest.TestCase):
         self.assertEqual(self.kopieren(), ["teil/gewichte.bin"])
         self.assertEqual((self.ziel / "teil/gewichte.bin").read_bytes(), GROSS)
 
-    def test_reparieren_ersetzt_nur_mit_geprueftem(self) -> None:
-        self.anlegen(self.ziel, "teil/gewichte.bin", LUECKE, original=GROSS)
-        ps.pruefen(self.ziel, self.gemerkt)
+    def reparieren(self, *fassungen: dict[str, bytes], liefert: bytes | None = None) -> list[str]:
+        """HuggingFace nachgestellt: `fassungen` von neu nach alt, die erste ist der Sync-Stand."""
 
-        def laden(inhalt: bytes):  # type: ignore[no-untyped-def]
-            def holen(repo: str, rel: str, commit: str, nach: Path, groesse: int) -> Path:
-                self.assertEqual((repo, commit), ("a/b", "c0ffee"))
+        def summe(rel: str, inhalt: bytes) -> str:
+            if rel.endswith(".json"):
+                return hashlib.sha1(b"blob %d\0" % len(inhalt) + inhalt).hexdigest()
+            return hashlib.sha256(inhalt).hexdigest()
+
+        class Nachbau(ps.Hub):
+            def __init__(self) -> None:
+                pass
+
+            def soll(self, repo: str, commit: str) -> dict[str, ps.Soll]:
+                f = fassungen[int(commit)]
+                return {rel: ps.Soll(commit, summe(rel, i)) for rel, i in f.items()}
+
+            def commits(self, repo: str) -> list[str]:
+                return [str(n) for n in range(len(fassungen))]
+
+            def laden(self, repo: str, rel: str, commit: str, nach: Path, groesse: int) -> Path:
                 (nach / rel).parent.mkdir(parents=True, exist_ok=True)
-                (nach / rel).write_bytes(inhalt)
+                (nach / rel).write_bytes(liefert or fassungen[int(commit)][rel])
                 return nach / rel
 
-            return holen
-
+        stand = self.wurzel / "stand.json"
+        stand.write_text('{"a/b": {"sha": "0"}}')
         with (
             mock.patch.object(ps, "ZWISCHENLAGER", self.wurzel / "lager"),
+            mock.patch.object(ps, "SYNC_STAND", stand),
             mock.patch.object(ps, "RESERVE", 0),
         ):
-            falsch = ps.reparieren(self.ziel, self.gemerkt, laden(GROSS[::-1]))
-            self.assertEqual(falsch, ["teil/gewichte.bin"])
-            self.assertEqual((self.ziel / "teil/gewichte.bin").read_bytes(), LUECKE)
-            self.assertEqual(ps.reparieren(self.ziel, self.gemerkt, laden(GROSS)), [])
-        self.assertEqual((self.ziel / "teil/gewichte.bin").read_bytes(), GROSS)
-        self.assertEqual(ps.beschaedigte(self.ziel, self.gemerkt), [])
+            return ps.reparieren(self.ziel, self.gemerkt, Nachbau())
 
-    def test_kleine_angepasste_datei_bleibt(self) -> None:
+    def test_reparieren_ersetzt_nur_mit_geprueftem(self) -> None:
+        self.anlegen(self.ziel, "gewichte.bin", LUECKE, original=GROSS)
+        falsch = self.reparieren({"gewichte.bin": GROSS}, liefert=GROSS[::-1])
+        self.assertEqual(falsch, ["gewichte.bin"])
+        self.assertEqual((self.ziel / "gewichte.bin").read_bytes(), LUECKE)
+        self.assertEqual(self.reparieren({"gewichte.bin": GROSS}), [])
+        self.assertEqual((self.ziel / "gewichte.bin").read_bytes(), GROSS)
+
+    def test_veraltete_datei_mit_veraltetem_vermerk_wird_erneuert(self) -> None:
+        self.anlegen(self.ziel, "gewichte.bin", GROSS)
+        self.assertEqual(ps.pruefen(self.ziel, self.gemerkt)["ok"], ["gewichte.bin"])
+        self.reparieren({"gewichte.bin": GROSS[::-1]}, {"gewichte.bin": GROSS})
+        self.assertEqual((self.ziel / "gewichte.bin").read_bytes(), GROSS[::-1])
+        self.assertEqual(ps.pruefen(self.ziel, self.gemerkt)["ok"], ["gewichte.bin"])
+
+    def test_veralteter_vermerk_ersetzt_keine_aktuelle_datei(self) -> None:
+        self.anlegen(self.ziel, "gewichte.bin", GROSS, original=GROSS[::-1])
+        self.reparieren({"gewichte.bin": GROSS}, {"gewichte.bin": GROSS[::-1]}, liefert=b"falsch")
+        self.assertEqual((self.ziel / "gewichte.bin").read_bytes(), GROSS)
+        self.assertEqual(ps.pruefen(self.ziel, self.gemerkt)["ok"], ["gewichte.bin"])
+
+    def test_kleine_datei_veraltet_oder_angepasst(self) -> None:
+        for inhalt, danach in ((b'{"a": 1}', b'{"a": 2}'), (b'{"a": 9}', b'{"a": 9}')):
+            self.anlegen(self.ziel, "config.json", inhalt)
+            self.reparieren({"config.json": b'{"a": 2}'}, {"config.json": b'{"a": 1}'})
+            self.assertEqual((self.ziel / "config.json").read_bytes(), danach)
+
+    def test_angepasste_kleine_datei_wird_mitkopiert(self) -> None:
         self.anlegen(self.quelle, "config.json", b"{}")
         vermerk = self.quelle / ps.VERMERKE / "config.json.metadata"
         vermerk.write_text(f"c0ffee\n{'0' * 40}\n1.0\n")
         self.assertEqual(self.kopieren(), [])
         self.assertEqual((self.ziel / "config.json").read_bytes(), b"{}")
         self.assertEqual(ps.pruefen(self.ziel, self.gemerkt)["geaendert"], ["config.json"])
-        self.assertEqual(ps.beschaedigte(self.ziel, self.gemerkt), [])
-        self.assertEqual(ps.beschaedigte(self.ziel, self.gemerkt, True), ["config.json"])
 
 
 if __name__ == "__main__":

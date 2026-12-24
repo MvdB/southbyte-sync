@@ -56,7 +56,7 @@ Everything lives in `hf_sync.py`. The control flow in `main()`:
 
 HuggingFace publishes a checksum per file: SHA-256 for LFS/xet files, git-SHA-1 for the rest.
 The hub writes it to `.cache/huggingface/download/<path>.metadata` at download time, for gated
-repos too. That file is the reference, so a check needs no network.
+repos too. That file is the reference for `pruefen` and `kopieren`, so neither needs the network.
 
 - **Never compare by size.** An aborted write to a network share leaves a full-size file with
   holes, and an upstream update can have the same size as its predecessor. Both happened, and the
@@ -65,10 +65,13 @@ repos too. That file is the reference, so a check needs no network.
   a correct copy. Exit 0 means every file at the target is right — anything that deletes the source
   afterwards must depend on that exit code.
 - Computed checksums are kept in `.pruefsummen.sqlite`, valid while size and mtime are unchanged.
-- Small files that differ are reported as `geaendert`, not replaced: people edit configs by hand.
-  `reparieren --auch-kleine` resets them.
-- `reparieren` loads the commit named in the metadata file, not the newest one, so a model
-  directory never ends up with files from two revisions.
+- `pruefen` reports small files that differ as `geaendert`: people edit configs by hand.
+- **The metadata file can be outdated itself** in a mirror that was ever filled by size comparison:
+  it has the same length after an update, so it never arrived. An old file next to an old metadata
+  file looks correct. `reparieren` therefore asks HuggingFace for the file list of the commit in
+  `.sync_state.json` (fallback: the newest metadata file) and brings the whole directory to it.
+- A small file that differs is replaced only if its content matches an earlier upstream revision.
+  Anything else was edited by hand and stays.
 
 Layout convention: `owner/repo` on HF becomes the directory `owner--repo/` locally
 (via `local_dir_for()`). `*--*/` is gitignored so model directories never get committed.

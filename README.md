@@ -109,13 +109,13 @@ comparison calls that a finished copy.
 # copy one model; exit code 0 only if every file at the target is verified
 python pruefsummen.py kopieren ./owner--repo /mnt/store/owner--repo
 
-# check everything in a store, then re-download what is damaged
+# check everything in a store, then re-download what is damaged or outdated
 python pruefsummen.py pruefen /mnt/store
 python pruefsummen.py reparieren /mnt/store
 ```
 
 Checksums come from the metadata the hub stores with each download, so checking works offline and
-for gated models. Results are remembered in `.pruefsummen.sqlite`; unchanged files are not read again.
+for gated models. `reparieren` also asks HuggingFace for the revision last synced. Results are remembered in `.pruefsummen.sqlite`; unchanged files are not read again.
 
 ## Automating with Task Scheduler (Windows)
 

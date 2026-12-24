@@ -6,6 +6,8 @@ HuggingFace nennt zu jeder Datei eine Prüfsumme (SHA-256 für große, git-SHA-1
 für kleine), auch bei Modellen mit Zugangsschranke, sofern der Token Zugriff
 hat. huggingface_hub schreibt sie beim Download als Vermerk neben das Modell
 (.cache/huggingface/download/<pfad>.metadata). Dagegen wird hier geprüft.
+`reparieren` fragt zusätzlich HuggingFace selbst: In einem alten Spiegel kann auch
+der Vermerk veraltet sein, dann bestätigt er eine veraltete Datei.
 
 Größe und Änderungszeit reichen dafür nicht: Bricht ein Schreibvorgang auf
 einem Netzlaufwerk ab, bleibt eine Datei voller Größe mit Lücken liegen.
@@ -13,7 +15,7 @@ einem Netzlaufwerk ab, bleibt eine Datei voller Größe mit Lücken liegen.
     pruefsummen.py kopieren   <quelle> <ziel>   Modellordner abgleichen; Exit 0 nur,
                                                 wenn am Ziel jede Datei stimmt
     pruefsummen.py pruefen    <ordner> ...      alle Modellordner darin durchrechnen
-    pruefsummen.py reparieren <ordner> ...      Beschädigtes neu von HuggingFace laden
+    pruefsummen.py reparieren <ordner> ...      Beschädigtes und Veraltetes neu laden
 
 Gerechnete Prüfsummen merkt sich eine SQLite-Datei (PRUEFSUMMEN_DB). Solange
 Größe und Änderungszeit einer Datei gleich bleiben, wird sie nicht erneut
@@ -22,6 +24,7 @@ gelesen; `pruefen --neu` rechnet trotzdem.
 
 import argparse
 import hashlib
+import json
 import logging
 import mmap
 import os
@@ -29,7 +32,7 @@ import shutil
 import sqlite3
 import sys
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Iterator
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -39,6 +42,8 @@ ZWISCHENLAGER = Path(os.environ.get("PRUEFSUMMEN_LAGER", SCRIPT_DIR / ".reparatu
 VERMERKE = Path(".cache/huggingface/download")
 HALB = ".unvollstaendig"  # Endung, solange eine Kopie nicht geprüft ist
 BLOCK = 8 << 20
+SYNC_STAND = SCRIPT_DIR / ".sync_state.json"  # je Modell der Commit, den hf_sync.py zuletzt holte
+TAG = 86400
 RESERVE = 50 << 30  # so viel Platz bleibt beim Nachladen auf der lokalen Platte frei
 
 log = logging.getLogger(__name__)
@@ -62,6 +67,21 @@ class Gemerkt:
         self.db.execute(
             "CREATE TABLE IF NOT EXISTS summen (pfad TEXT, art TEXT, groesse INTEGER,"
             " mtime_ns INTEGER, summe TEXT, zeit REAL, PRIMARY KEY (pfad, art))"
+        )
+        self.db.execute(
+            "CREATE TABLE IF NOT EXISTS abgleich (modell TEXT PRIMARY KEY, offen INTEGER, zeit REAL)"
+        )
+
+    def erledigt(self, modell: Path) -> bool:
+        """Mit HuggingFace abgeglichen; ein Rest wird frühestens nach einem Tag erneut versucht."""
+        zeile = self.db.execute(
+            "SELECT offen, zeit FROM abgleich WHERE modell=?", (str(modell),)
+        ).fetchone()
+        return bool(zeile) and (zeile[0] == 0 or time.time() - zeile[1] < TAG)
+
+    def abgeglichen(self, modell: Path, offen: int) -> None:
+        self.db.execute(
+            "INSERT OR REPLACE INTO abgleich VALUES (?,?,?)", (str(modell), offen, time.time())
         )
 
     def lesen(self, pfad: Path, art: str) -> str | None:
@@ -302,63 +322,124 @@ def pruefen(modell: Path, gemerkt: Gemerkt, neu: bool = False) -> dict[str, list
     return befund
 
 
-def beschaedigte(modell: Path, gemerkt: Gemerkt, auch_kleine: bool = False) -> list[str]:
-    """Dateien, deren gemerkte Prüfsumme dem Vermerk widerspricht. Rechnet nichts neu."""
-    treffer = []
-    for rel in dateien(modell):
-        soll = soll_lesen(modell, rel)
-        if soll is None or (modell / rel).is_symlink():
+class Hub:
+    """Was `reparieren` von HuggingFace braucht."""
+
+    def __init__(self) -> None:
+        from huggingface_hub import HfApi
+
+        from hf_sync import load_token
+
+        self.token = load_token()
+        self.api = HfApi()
+
+    def soll(self, repo: str, commit: str) -> dict[str, Soll]:
+        """Alle Dateien einer Fassung mit ihrer Prüfsumme."""
+        info = self.api.model_info(repo, revision=commit, files_metadata=True, token=self.token)
+        summen = {s.rfilename: s.lfs.sha256 if s.lfs else s.blob_id for s in info.siblings or []}
+        return {rel: Soll(commit, summe) for rel, summe in summen.items() if summe}
+
+    def commits(self, repo: str) -> list[str]:
+        return [c.commit_id for c in self.api.list_repo_commits(repo, token=self.token)]
+
+    def laden(self, repo: str, rel: str, commit: str, nach: Path, groesse: int) -> Path:
+        from huggingface_hub import hf_hub_download
+
+        from hf_sync import xet_wenn_noetig
+
+        with xet_wenn_noetig(groesse):
+            pfad = hf_hub_download(repo, rel, revision=commit, local_dir=nach, token=self.token)
+        return Path(pfad)
+
+
+def letzte_fassung(modell: Path) -> str | None:
+    """Der Commit, auf dem der Modellordner stehen soll.
+
+    Maßgeblich ist, was hf_sync.py zuletzt geholt hat. Fehlt der Eintrag, gilt der
+    jüngste Vermerk: Ein Download schreibt alle Vermerke neu, ältere daneben sind Reste.
+    """
+    try:
+        stand = json.loads(SYNC_STAND.read_text(encoding="utf-8"))
+        if commit := stand.get(modell.name.replace("--", "/", 1), {}).get("sha"):
+            return str(commit)
+    except (OSError, json.JSONDecodeError):
+        pass
+    juengster: tuple[float, str | None] = (0.0, None)
+    for vermerk in (modell / VERMERKE).rglob("*.metadata"):
+        zeilen = vermerk.read_text().split("\n")
+        try:
+            juengster = max(juengster, (float(zeilen[2]), zeilen[0]), key=lambda x: x[0])
+        except (IndexError, ValueError):
             continue
+    return juengster[1]
+
+
+def vermerken(modell: Path, rel: str, soll: Soll) -> None:
+    if soll_lesen(modell, rel) != soll:
+        ziel = modell / VERMERKE / f"{rel}.metadata"
+        ziel.parent.mkdir(parents=True, exist_ok=True)
+        halb = ziel.with_name(ziel.name + HALB)
+        halb.write_text(f"{soll.commit}\n{soll.summe}\n{time.time()}\n")
+        os.replace(halb, ziel)
+
+
+def datei_ersetzen(modell: Path, rel: str, soll: Soll, gemerkt: Gemerkt, hub: Hub) -> str | None:
+    """Lädt eine Datei neu und tauscht sie geprüft aus. Gibt im Fehlerfall den Grund zurück."""
+    lager = ZWISCHENLAGER / modell.name
+    ZWISCHENLAGER.mkdir(parents=True, exist_ok=True)
+    groesse = (modell / rel).stat().st_size
+    if shutil.disk_usage(ZWISCHENLAGER).free < groesse + RESERVE:
+        return f"zu wenig Platz in {ZWISCHENLAGER}"
+    log.info(f"[LADEN]    {modell.name}/{rel}  (Fassung {soll.commit[:8]})")
+    try:
+        frisch = hub.laden(modell.name.replace("--", "/", 1), rel, soll.commit, lager, groesse)
+    except Exception as exc:  # Netz oder Zugriff: Die nächste Datei kann trotzdem gehen
+        return f"{type(exc).__name__}: {(str(exc).splitlines() or [''])[0]}"
+    grund = datei_kopieren(frisch, modell / rel, soll.summe, gemerkt)
+    if not grund:
+        shutil.rmtree(lager, ignore_errors=True)  # nur das eigene Zwischenlager
+    return grund
+
+
+def reparieren(modell: Path, gemerkt: Gemerkt, hub: Hub) -> list[str]:
+    """Bringt einen Modellordner auf eine einheitliche, unbeschädigte Fassung.
+
+    Verglichen wird mit HuggingFace in der Fassung von `letzte_fassung`. Große
+    Dateien, die abweichen, werden ersetzt. Eine kleine nur, wenn ihr Inhalt einer
+    früheren Fassung entspricht, also veraltet ist; sonst hat sie jemand angepasst,
+    und sie bleibt. Das alte Stück weicht immer erst der geprüften Kopie.
+    """
+    repo, commit = modell.name.replace("--", "/", 1), letzte_fassung(modell)
+    if commit is None:
+        log.warning(f"[OHNE STAND] {modell.name}  – nicht von HuggingFace oder ohne Vermerke")
+        return []
+    try:
+        fassung = hub.soll(repo, commit)
+    except Exception as exc:
+        log.error(f"[OFFEN]    {modell.name}  – {type(exc).__name__}, Fassung {commit[:8]}")
+        return ["(Fassung nicht abrufbar)"]
+
+    offen: list[str] = []
+    frueher: list[dict[str, Soll]] | None = None
+    for rel, soll in sorted(fassung.items()):
+        datei = modell / rel
+        if datei.is_symlink() or not datei.exists():
+            continue  # bewusst nicht geladen oder von hf_sync.py aufgeräumt
         art = art_von(soll.summe)
-        ist = gemerkt.lesen(modell / rel, art) if art == "sha256" or auch_kleine else None
-        if ist and ist != soll.summe:
-            treffer.append(rel)
-    return treffer
-
-
-def von_huggingface(repo: str, rel: str, commit: str, nach: Path, groesse: int) -> Path:
-    """Lädt genau die Fassung, die der Vermerk nennt, auch wenn es inzwischen eine neuere gibt."""
-    from huggingface_hub import hf_hub_download
-
-    from hf_sync import load_token, xet_wenn_noetig
-
-    with xet_wenn_noetig(groesse):
-        pfad = hf_hub_download(repo, rel, revision=commit, local_dir=nach, token=load_token())
-    return Path(pfad)
-
-
-def reparieren(
-    modell: Path,
-    gemerkt: Gemerkt,
-    laden: Callable[[str, str, str, Path, int], Path] = von_huggingface,
-    auch_kleine: bool = False,
-) -> list[str]:
-    """Ersetzt beschädigte Dateien; das alte Stück weicht erst der geprüften Kopie."""
-    offen = []
-    for rel in beschaedigte(modell, gemerkt, auch_kleine):
-        soll = soll_lesen(modell, rel)
-        assert soll is not None
-        lager = ZWISCHENLAGER / modell.name
-        ZWISCHENLAGER.mkdir(parents=True, exist_ok=True)
-        groesse = (modell / rel).stat().st_size
-        grund: str | None
-        if shutil.disk_usage(ZWISCHENLAGER).free < groesse + RESERVE:
-            grund = f"zu wenig Platz in {ZWISCHENLAGER}"
-        else:
-            log.info(f"[LADEN]    {modell.name}/{rel}  (Fassung {soll.commit[:8]})")
-            try:
-                repo = modell.name.replace("--", "/", 1)
-                frisch = laden(repo, rel, soll.commit, lager, groesse)
-                grund = datei_kopieren(frisch, modell / rel, soll.summe, gemerkt)
-            except Exception as exc:
-                # Netz, Zugriff oder Fassung nicht mehr da: mit der nächsten Datei weiter
-                grund = f"{type(exc).__name__}: {str(exc).splitlines()[0] if str(exc) else ''}"
-        if grund:
-            offen.append(rel)
-            log.error(f"[OFFEN]    {modell.name}/{rel}  – {grund}")
-        else:
+        ist = ist_summe(datei, art, gemerkt)
+        if ist != soll.summe:
+            if art == "git":
+                if frueher is None:
+                    frueher = [hub.soll(repo, c) for c in hub.commits(repo)]
+                if not any(rel in f and f[rel].summe == ist for f in frueher):
+                    log.info(f"[GEÄNDERT] {modell.name}/{rel}  – kein Original, bleibt so")
+                    continue
+            if grund := datei_ersetzen(modell, rel, soll, gemerkt, hub):
+                offen.append(rel)
+                log.error(f"[OFFEN]    {modell.name}/{rel}  – {grund}")
+                continue
             log.info(f"[REPARIERT] {modell.name}/{rel}")
-            shutil.rmtree(lager, ignore_errors=True)  # nur das eigene Zwischenlager
+        vermerken(modell, rel, soll)
     return offen
 
 
@@ -381,7 +462,7 @@ def main() -> int:
     p.add_argument("--neu", action="store_true", help="auch schon gerechnete Dateien neu lesen")
     r = sub.add_parser("reparieren")
     r.add_argument("ordner", type=Path, nargs="+")
-    r.add_argument("--auch-kleine", action="store_true", help='auch "geaendert" zurücksetzen')
+    r.add_argument("--neu", action="store_true", help="auch schon abgeglichene Modelle")
     a = ap.parse_args()
 
     logging.basicConfig(
@@ -395,14 +476,18 @@ def main() -> int:
             return 2
         return 1 if kopieren(a.quelle, a.ziel, gemerkt, a.nur_fehlende) else 0
 
+    hub = Hub() if a.befehl == "reparieren" else None
     schlecht = 0
     for wurzel in a.ordner:
         if not wurzel.is_dir():
             log.error(f"Ordner fehlt: {wurzel}")
             return 2
         for modell in modellordner(wurzel):
-            if a.befehl == "reparieren":
-                schlecht += len(reparieren(modell, gemerkt, auch_kleine=a.auch_kleine))
+            if hub:
+                if a.neu or not gemerkt.erledigt(modell):
+                    offen = reparieren(modell, gemerkt, hub)
+                    gemerkt.abgeglichen(modell, len(offen))
+                    schlecht += len(offen)
                 continue
             befund = pruefen(modell, gemerkt, a.neu)
             schlecht += len(befund["beschaedigt"])
