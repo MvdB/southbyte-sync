@@ -6,6 +6,8 @@
 hf_sync.log
 *.log
 *.bak
+.pruefsummen.sqlite*
+.reparatur/
 
 # Modell-Verzeichnisse (lokal gecacht, nicht versioniert)
 *--*/
