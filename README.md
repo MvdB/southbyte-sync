@@ -11,6 +11,7 @@ Updates are detected via commit SHA — already-current models are skipped witho
 2. Fetches the full collection (by name) from your account
 3. For each model, compares the remote commit SHA against the locally stored one
 4. Downloads or updates only what has changed
+5. Verifies every file against the checksum HuggingFace publishes for it and re-downloads a damaged one
 
 Local directory layout mirrors the collection:
 
@@ -98,6 +99,24 @@ Zusammenfassung:
 
 A full log is written to `hf_sync.log` alongside the script.
 
+## Copying models to a second store
+
+`pruefsummen.py` copies model directories to a NAS or second disk and verifies them by checksum
+instead of size. An aborted write to a network share can leave a full-size file with holes; a size
+comparison calls that a finished copy.
+
+```bash
+# copy one model; exit code 0 only if every file at the target is verified
+python pruefsummen.py kopieren ./owner--repo /mnt/store/owner--repo
+
+# check everything in a store, then re-download what is damaged
+python pruefsummen.py pruefen /mnt/store
+python pruefsummen.py reparieren /mnt/store
+```
+
+Checksums come from the metadata the hub stores with each download, so checking works offline and
+for gated models. Results are remembered in `.pruefsummen.sqlite`; unchanged files are not read again.
+
 ## Automating with Task Scheduler (Windows)
 
 Create a basic task that runs `hf_sync.bat` on a schedule — daily or on login.
@@ -105,7 +124,7 @@ Create a basic task that runs `hf_sync.bat` on a schedule — daily or on login.
 ## Requirements
 
 - Python 3.11+
-- `huggingface_hub >= 0.24.0`
+- `huggingface_hub >= 1.0` (files over 50 GB additionally need `hf_xet`; it is used for those even if `HF_HUB_DISABLE_XET` is set)
 - `python-dotenv >= 1.0.0`
 
 ## Part of the southbyte family

@@ -22,12 +22,16 @@ import logging
 import os
 import shutil
 import sys
+from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import date
 from pathlib import Path
 
 from dotenv import load_dotenv
-from huggingface_hub import HfApi, snapshot_download
+from huggingface_hub import HfApi, constants, hf_hub_download, snapshot_download
 from huggingface_hub.utils import GatedRepoError, RepositoryNotFoundError
+
+from pruefsummen import DB, Gemerkt, pruefen, soll_lesen
 
 # ---------------------------------------------------------------------------
 # Pfade und .env
@@ -260,26 +264,75 @@ def find_collection(api: HfApi, username: str, token: str):
     return api.get_collection(match.slug, token=token)
 
 
-def get_remote_info(api: HfApi, model_id: str, token: str) -> tuple[str | None, set[str]]:
-    """Commit-SHA und Dateiliste des Modells auf HuggingFace.
+@contextmanager
+def xet_wenn_noetig(groesste_datei: int) -> Iterator[None]:
+    """Schaltet xet nur für Dateien ein, die HuggingFace über HTTP nicht mehr ausliefert.
+
+    Ab 50 GB verweigert der Hub den HTTP-Weg. Wer xet sonst abgeschaltet hat
+    (HF_HUB_DISABLE_XET), käme an solche Dateien nie heran.
+    """
+    vorher = constants.HF_HUB_DISABLE_XET
+    if groesste_datei > constants.MAX_HTTP_DOWNLOAD_SIZE:
+        constants.HF_HUB_DISABLE_XET = False
+    try:
+        yield
+    finally:
+        constants.HF_HUB_DISABLE_XET = vorher
+
+
+def pruefen_und_nachladen(model_id: str, token: str, gemerkt: Gemerkt) -> bool:
+    """Rechnet ein Modell gegen die Prüfsummen von HuggingFace nach.
+
+    Eine beschädigte Datei wird einmal neu geladen. False, wenn sie danach immer
+    noch nicht stimmt. Schon geprüfte, unveränderte Dateien kosten nichts.
+    """
+    local_dir = local_dir_for(model_id)
+    befund = pruefen(local_dir, gemerkt)
+    for rel in befund["geaendert"]:
+        log.info(f"[GEÄNDERT] {model_id}  {rel}  – weicht vom Original ab, bleibt so")
+    for rel in befund["beschaedigt"]:
+        soll = soll_lesen(local_dir, rel)
+        if soll is None:
+            continue
+        log.warning(f"[SCHADEN]  {model_id}  {rel}  – falsche Prüfsumme, lade neu")
+        with xet_wenn_noetig((local_dir / rel).stat().st_size):
+            try:
+                hf_hub_download(
+                    model_id,
+                    rel,
+                    revision=soll.commit,
+                    local_dir=str(local_dir),
+                    token=token,
+                    force_download=True,
+                )
+            except Exception as exc:
+                log.error(f"[FAIL]     {model_id}  {rel}  → {exc}")
+    if befund["beschaedigt"] and pruefen(local_dir, gemerkt)["beschaedigt"]:
+        log.error(f"[FAIL]     {model_id}  → Prüfsumme stimmt auch nach dem Neuladen nicht.")
+        return False
+    return True
+
+
+def get_remote_info(api: HfApi, model_id: str, token: str) -> tuple[str | None, dict[str, int]]:
+    """Commit-SHA und Dateiliste (Pfad → Größe) des Modells auf HuggingFace.
 
     Beides kommt aus demselben model_info-Aufruf; die Dateiliste ist die
     Grundlage fürs Aufräumen und bleibt bei jedem Fehler leer, damit ein
     Aussetzer nie als Löschsignal durchgeht.
     """
     try:
-        info = api.model_info(model_id, token=token)
+        info = api.model_info(model_id, token=token, files_metadata=True)
         sha: str | None = info.sha
-        return sha, {s.rfilename for s in (info.siblings or [])}
+        return sha, {s.rfilename: s.size or 0 for s in (info.siblings or [])}
     except RepositoryNotFoundError:
         log.error(f"[{model_id}] Repository nicht gefunden (privat oder gelöscht?).")
-        return None, set()
+        return None, {}
     except GatedRepoError:
         log.error(f"[{model_id}] Zugriff verweigert (gated model – Lizenz akzeptieren?).")
-        return None, set()
+        return None, {}
     except Exception as exc:
         log.warning(f"[{model_id}] SHA konnte nicht abgerufen werden: {exc}")
-        return None, set()
+        return None, {}
 
 
 def sync_model(
@@ -287,6 +340,7 @@ def sync_model(
     token: str,
     remote_sha: str | None,
     state: dict,
+    groesste_datei: int = 0,
 ) -> str:
     """
     Lädt ein Modell herunter oder überspringt es wenn aktuell.
@@ -336,7 +390,8 @@ def sync_model(
         if IGNORE_PATTERNS:
             kwargs["ignore_patterns"] = IGNORE_PATTERNS
 
-        snapshot_download(**kwargs)
+        with xet_wenn_noetig(groesste_datei):
+            snapshot_download(**kwargs)
 
     except GatedRepoError:
         log.error(f"[FAIL]     {model_id}  → gated, bitte Lizenz auf HF akzeptieren.")
@@ -378,6 +433,7 @@ def main() -> None:
     token = load_token()
     api = HfApi()
     state = load_state()
+    gemerkt = Gemerkt(DB)
 
     # Nutzer identifizieren
     try:
@@ -408,13 +464,16 @@ def main() -> None:
     for item in model_items:
         model_id = item.item_id
         remote_sha, remote_files = get_remote_info(api, model_id, token)
-        result = sync_model(model_id, token, remote_sha, state)
+        groesste = max(remote_files.values(), default=0)
+        result = sync_model(model_id, token, remote_sha, state, groesste)
+        if result != "failed" and not pruefen_und_nachladen(model_id, token, gemerkt):
+            result = "failed"
         counts[result] += 1
 
         # Auch nach [OK] aufräumen: Dateien, die ein früherer Lauf schon mit dem
         # aktuellen SHA liegen ließ, würden sonst nie auffallen.
         if result != "failed":
-            n, freed = prune_removed(model_id, remote_files)
+            n, freed = prune_removed(model_id, set(remote_files))
             pruned_files += n
             pruned_bytes += freed
 

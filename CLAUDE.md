@@ -4,8 +4,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-A single-file Python tool (`hf_sync.py`) that mirrors a named HuggingFace collection to local
-directories. Driven by SHA comparison: each model's remote commit SHA is checked against
+A Python tool (`hf_sync.py`) that mirrors a named HuggingFace collection to local
+directories, plus `pruefsummen.py`, which checks and copies those directories by checksum. Driven by SHA comparison: each model's remote commit SHA is checked against
 `.sync_state.json`, and only changed/missing models are downloaded via `snapshot_download`.
 
 ## Commands
@@ -17,13 +17,17 @@ python hf_sync.py
 # Windows entrypoint — note: hardcoded to A:\.venv\Scripts\python.exe in hf_sync.bat
 hf_sync.bat
 
-# Lint / format / type-check — these three are what CI runs
-ruff check hf_sync.py
-ruff format --check hf_sync.py
-mypy hf_sync.py
-```
+# Copy a model to a second store / check a store / re-download what is damaged
+python pruefsummen.py kopieren owner--repo /mnt/store/owner--repo
+python pruefsummen.py pruefen /mnt/store
+python pruefsummen.py reparieren /mnt/store
 
-There are no tests. CI (`.github/workflows/ci.yml`) only runs the three checks above.
+# Lint / format / type-check / tests — these four are what CI runs
+ruff check .
+ruff format --check .
+mypy hf_sync.py pruefsummen.py
+python -m unittest test_pruefsummen   # name the module: discovery walks into model directories
+```
 
 ## Architecture
 
@@ -45,6 +49,26 @@ Everything lives in `hf_sync.py`. The control flow in `main()`:
      `snapshot_download` never deletes, so a shard set that was replaced upstream would
      otherwise sit on disk forever. Runs after `[OK]` too, since a file deleted in a
      commit that was already synced is only ever caught by a later sweep.
+   - `pruefen_und_nachladen()` compares every file with HuggingFace's checksum and re-downloads
+     a damaged one once. Already verified, unchanged files are skipped.
+
+### Checksums (`pruefsummen.py`)
+
+HuggingFace publishes a checksum per file: SHA-256 for LFS/xet files, git-SHA-1 for the rest.
+The hub writes it to `.cache/huggingface/download/<path>.metadata` at download time, for gated
+repos too. That file is the reference, so a check needs no network.
+
+- **Never compare by size.** An aborted write to a network share leaves a full-size file with
+  holes, and an upstream update can have the same size as its predecessor. Both happened, and the
+  first one cost archived models their only good copy.
+- `kopieren` writes to `<name>.unvollstaendig` past the page cache, reads it back, and renames only
+  a correct copy. Exit 0 means every file at the target is right — anything that deletes the source
+  afterwards must depend on that exit code.
+- Computed checksums are kept in `.pruefsummen.sqlite`, valid while size and mtime are unchanged.
+- Small files that differ are reported as `geaendert`, not replaced: people edit configs by hand.
+  `reparieren --auch-kleine` resets them.
+- `reparieren` loads the commit named in the metadata file, not the newest one, so a model
+  directory never ends up with files from two revisions.
 
 Layout convention: `owner/repo` on HF becomes the directory `owner--repo/` locally
 (via `local_dir_for()`). `*--*/` is gitignored so model directories never get committed.
