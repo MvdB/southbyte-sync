@@ -44,6 +44,8 @@ HALB = ".unvollstaendig"  # Endung, solange eine Kopie nicht geprüft ist
 BLOCK = 8 << 20
 SYNC_STAND = SCRIPT_DIR / ".sync_state.json"  # je Modell der Commit, den hf_sync.py zuletzt holte
 TAG = 86400
+AUSFALL = "Schreib- oder Lesefehler"
+AUSFAELLE_HOECHSTENS = 3  # in Folge, danach ist das Laufwerk weg und nicht nur kurz still
 RESERVE = 50 << 30  # so viel Platz bleibt beim Kopieren und Nachladen auf jeder Platte frei
 
 log = logging.getLogger(__name__)
@@ -227,7 +229,7 @@ def datei_kopieren(quelle: Path, ziel: Path, summe: str, gemerkt: Gemerkt) -> st
             os.replace(halb, ziel)
             gemerkt.merken(ziel, art, summe)
     except OSError as exc:
-        grund = f"Schreib- oder Lesefehler: {exc}"
+        grund = f"{AUSFALL}: {exc}"
     if grund:
         try:
             halb.unlink(missing_ok=True)
@@ -280,7 +282,7 @@ def kopieren(quelle: Path, ziel: Path, gemerkt: Gemerkt, nur_fehlende: bool = Fa
                 log.warning(f"[ERNEUERN] {nach}  – gleiche Größe, andere Prüfsumme")
             grund = datei_kopieren(von, nach, summe, gemerkt)
         except OSError as exc:
-            grund = f"Schreib- oder Lesefehler: {exc}"
+            grund = f"{AUSFALL}: {exc}"
         if grund:
             fehler.append(rel)
             log.error(f"[FEHLER]   {nach}  – {grund}")
@@ -438,12 +440,39 @@ def reparieren(modell: Path, gemerkt: Gemerkt, hub: Hub) -> list[str]:
                     log.info(f"[GEÄNDERT] {modell.name}/{rel}  – kein Original, bleibt so")
                     continue
             if grund := datei_ersetzen(modell, rel, soll, gemerkt, hub):
+                if grund.startswith(AUSFALL):
+                    raise OSError(f"{rel}: {grund}")  # nicht erst morgen wieder versuchen
                 offen.append(rel)
                 log.error(f"[OFFEN]    {modell.name}/{rel}  – {grund}")
                 continue
             log.info(f"[REPARIERT] {modell.name}/{rel}")
         vermerken(modell, rel, soll)
     return offen
+
+
+def alle_reparieren(modelle: list[Path], gemerkt: Gemerkt, hub: Hub, neu: bool = False) -> int:
+    """Repariert der Reihe nach und gibt zurück, wie viel offen blieb.
+
+    Antwortet Laufwerk oder Netz nicht, kommt das nächste Modell dran. Das betroffene
+    gilt nicht als abgeglichen, der nächste Lauf versucht es also gleich wieder. Fallen
+    mehrere in Folge aus, endet der Lauf: Jeder Zugriff wartet sonst minutenlang.
+    """
+    schlecht = ausfaelle = 0
+    for modell in modelle:
+        if not neu and gemerkt.erledigt(modell):
+            continue
+        try:
+            offen = reparieren(modell, gemerkt, hub)
+        except Exception as exc:
+            log.error(f"[OFFEN]    {modell.name}  – {type(exc).__name__}: {exc}")
+            schlecht, ausfaelle = schlecht + 1, ausfaelle + 1
+            if ausfaelle == AUSFAELLE_HOECHSTENS:
+                log.error(f"[ABBRUCH]  {ausfaelle} Modelle in Folge nicht lesbar, Rest später")
+                break
+            continue
+        gemerkt.abgeglichen(modell, len(offen))
+        schlecht, ausfaelle = schlecht + len(offen), 0
+    return schlecht
 
 
 # ---------------------------------------------------------------------------
@@ -485,13 +514,10 @@ def main() -> int:
         if not wurzel.is_dir():
             log.error(f"Ordner fehlt: {wurzel}")
             return 2
+        if hub:
+            schlecht += alle_reparieren(modellordner(wurzel), gemerkt, hub, a.neu)
+            continue
         for modell in modellordner(wurzel):
-            if hub:
-                if a.neu or not gemerkt.erledigt(modell):
-                    offen = reparieren(modell, gemerkt, hub)
-                    gemerkt.abgeglichen(modell, len(offen))
-                    schlecht += len(offen)
-                continue
             befund = pruefen(modell, gemerkt, a.neu)
             schlecht += len(befund["beschaedigt"])
             zahlen = ", ".join(f"{len(v)} {k}" for k, v in befund.items() if v)

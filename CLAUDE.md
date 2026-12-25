@@ -77,6 +77,9 @@ repos too. That file is the reference for `pruefen` and `kopieren`, so neither n
   `.sync_state.json` (fallback: the newest metadata file) and brings the whole directory to it.
 - A small file that differs is replaced only if its content matches an earlier upstream revision.
   Anything else was edited by hand and stays.
+- When the share stops answering, `reparieren` skips to the next model and does not record the failed
+  one, so the next run retries it. Three failures in a row end the run. Models whose revision is gone
+  from HuggingFace are recorded and retried once a day.
 
 Layout convention: `owner/repo` on HF becomes the directory `owner--repo/` locally
 (via `local_dir_for()`). `*--*/` is gitignored so model directories never get committed.
