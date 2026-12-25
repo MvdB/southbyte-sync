@@ -139,6 +139,33 @@ class Spiegel(unittest.TestCase):
         self.assertEqual((self.ziel / "gewichte.bin").read_bytes(), GROSS)
         self.assertEqual(ps.pruefen(self.ziel, self.gemerkt)["ok"], ["gewichte.bin"])
 
+    def test_schreibfehler_gilt_nicht_als_erledigt(self) -> None:
+        self.anlegen(self.ziel, "gewichte.bin", LUECKE, original=GROSS)
+        aussetzer = mock.Mock(side_effect=OSError(5, "Input/output error"))
+        with mock.patch.object(ps, "uebertragen", aussetzer), self.assertRaises(OSError):
+            self.reparieren({"gewichte.bin": GROSS})
+        self.assertEqual((self.ziel / "gewichte.bin").read_bytes(), LUECKE)
+        self.assertEqual(self.reparieren({"gewichte.bin": GROSS}), [])
+
+    def alle(self, *ergebnisse: object) -> tuple[int, list[str], list[bool]]:
+        """Ein Lauf über so viele Modelle: offene Posten, welche dran waren, welche erledigt sind."""
+        modelle = [self.wurzel / f"nas/m{n}" for n in range(len(ergebnisse))]
+        with mock.patch.object(ps, "reparieren", side_effect=ergebnisse) as lauf:
+            offen = ps.alle_reparieren(modelle, self.gemerkt, mock.Mock())
+        dran = [aufruf.args[0].name for aufruf in lauf.call_args_list]
+        return offen, dran, [self.gemerkt.erledigt(m) for m in modelle]
+
+    def test_aussetzer_haelt_die_uebrigen_modelle_nicht_auf(self) -> None:
+        weg = OSError(5, "Input/output error")
+        self.assertEqual(self.alle(weg, [], ["x"]), (2, ["m0", "m1", "m2"], [False, True, True]))
+        self.assertEqual(self.alle([], [], []), (0, ["m0"], [True, True, True]))
+
+    def test_totes_laufwerk_beendet_den_lauf(self) -> None:
+        weg = OSError(5, "Input/output error")
+        offen, dran, erledigt = self.alle(weg, weg, [], weg, weg, weg, [])
+        self.assertEqual((offen, dran), (5, ["m0", "m1", "m2", "m3", "m4", "m5"]))
+        self.assertEqual(erledigt, [False, False, True, False, False, False, False])
+
     def test_kleine_datei_veraltet_oder_angepasst(self) -> None:
         for inhalt, danach in ((b'{"a": 1}', b'{"a": 2}'), (b'{"a": 9}', b'{"a": 9}')):
             self.anlegen(self.ziel, "config.json", inhalt)
