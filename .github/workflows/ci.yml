@@ -32,4 +32,4 @@ jobs:
         run: mypy hf_sync.py pruefsummen.py
 
       - name: Tests
-        run: python -m unittest test_pruefsummen
+        run: python -m unittest test_pruefsummen test_hf_sync

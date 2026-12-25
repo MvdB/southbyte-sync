@@ -20,6 +20,9 @@ class Spiegel(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.wurzel = Path(tmp.name)
         self.quelle, self.ziel = self.wurzel / "lokal/a--b", self.wurzel / "nas/a--b"
+        reserve = mock.patch.object(ps, "RESERVE", 0)  # die Prüfmaschine darf voll sein
+        reserve.start()
+        self.addCleanup(reserve.stop)
         self.gemerkt = ps.Gemerkt(self.wurzel / "summen.sqlite")
         self.addCleanup(self.gemerkt.db.close)
         self.anlegen(self.quelle, "teil/gewichte.bin", GROSS)
@@ -71,6 +74,12 @@ class Spiegel(unittest.TestCase):
             self.assertEqual(list(self.ziel.rglob(f"*{ps.HALB}")), [])
         self.assertEqual(self.kopieren(), [])
 
+    def test_volles_ziel_wird_nicht_beschrieben(self) -> None:
+        with mock.patch.object(ps, "RESERVE", 1 << 60):
+            self.assertIn("teil/gewichte.bin", self.kopieren())
+        self.assertFalse((self.ziel / "teil/gewichte.bin").exists())
+        self.assertEqual(self.kopieren(), [])
+
     def test_beschaedigte_quelle_ersetzt_keine_gute_kopie(self) -> None:
         self.assertEqual(self.kopieren(), [])
         self.anlegen(self.quelle, "teil/gewichte.bin", LUECKE + b"!", original=GROSS)
@@ -106,7 +115,6 @@ class Spiegel(unittest.TestCase):
         with (
             mock.patch.object(ps, "ZWISCHENLAGER", self.wurzel / "lager"),
             mock.patch.object(ps, "SYNC_STAND", stand),
-            mock.patch.object(ps, "RESERVE", 0),
         ):
             return ps.reparieren(self.ziel, self.gemerkt, Nachbau())
 

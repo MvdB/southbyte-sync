@@ -10,7 +10,7 @@ Updates are detected via commit SHA — already-current models are skipped witho
 1. Authenticates with the HuggingFace API using your token
 2. Fetches the full collection (by name) from your account
 3. For each model, compares the remote commit SHA against the locally stored one
-4. Downloads or updates only what has changed
+4. Adds up what is outstanding, reports it, and downloads only what leaves enough free disk space
 5. Verifies every file against the checksum HuggingFace publishes for it and re-downloads a damaged one
 
 Local directory layout mirrors the collection:
@@ -57,6 +57,7 @@ Set these variables in your `.env` file:
 |---|---|---|
 | `HF_TOKEN` | — | HuggingFace API token (required) |
 | `HF_COLLECTION` | `LocalCache` | Exact or partial name of the HF collection |
+| `HF_MIN_FREE_GB` | `200` | Disk space that always stays free. A model that would cut into it is not started; the next run tries again |
 
 To skip certain file types, edit `IGNORE_PATTERNS` at the top of `hf_sync.py`:
 
@@ -71,6 +72,9 @@ IGNORE_PATTERNS = ["*.msgpack", "flax_model*", "tf_model*", "rust_model*"]
 ```bash
 # Linux / macOS (uses .venv-linux automatically)
 ./hf_sync.sh
+
+# only show what is outstanding and whether it fits, download nothing
+./hf_sync.sh --platz
 
 # Windows (uses the local .venv automatically)
 hf_sync.bat
@@ -93,6 +97,7 @@ Zusammenfassung:
   Aktuell (übersprungen): 4
   Neu heruntergeladen:    1
   Aktualisiert:           1
+  Zu wenig Platz:         0
   Fehlgeschlagen:         0
 ============================================================
 ```
